@@ -13,7 +13,8 @@
 # architecture -a names) use. sing-box then builds from the patched
 # modules and vendor/ with CGO off, so the binary is static. Each
 # architecture gets <out>/chantey-<version>-linux-<arch>.tar.gz, holding
-# chantey, LICENSE and NOTICE, and its SHA-256 goes to <out>/SHA256SUMS.
+# chantey, LICENSE, NOTICE and THIRD_PARTY_NOTICES (the licence files of
+# the vendored modules built in), and its SHA-256 goes to <out>/SHA256SUMS.
 # -t runs the tests of every patched package first. -s also packs the
 # complete source the binaries are built from as
 # <out>/chantey-<version>-src.tar.gz: this script, the patches and the
@@ -49,6 +50,51 @@ export GOTOOLCHAIN
 W=$HERE/work/$BASE
 SB=$W/sing-box
 mkdir -p "$OUT"
+
+# notices <file> writes THIRD_PARTY_NOTICES: the licence files of every
+# vendored module that is built in (vendor/ keeps only the files of the
+# packages the builds use), each text once. sing-box and the patched
+# modules, which are not vendored, are in NOTICE.
+notices() {
+	local mods line mod ver other files f sum rel n
+	local -a prune
+	local -A seen=()
+	mapfile -t mods < <(awk '$1 == "#" && $3 ~ /^v/ && $4 != "=>" { print $2, $3 }' "$SB/vendor/modules.txt")
+	{
+		printf 'Chantey %s: third-party notices\n\n' "$VERSION"
+		printf '%s\n' \
+			"Besides sing-box and the modules NOTICE names, chantey is built from" \
+			"the following Go modules, each under the licence whose text follows" \
+			"its name. The source of every one of them is in vendor/ in the source" \
+			"archive of this release, chantey-$VERSION-src.tar.gz."
+		for line in "${mods[@]}"; do
+			mod=${line% *} ver=${line#* }
+			[ -d "$SB/vendor/$mod" ] || continue
+			prune=()
+			for other in "${mods[@]}"; do
+				case ${other% *} in "$mod"/*) prune+=(-path "$SB/vendor/${other% *}" -prune -o) ;; esac
+			done
+			files=$(find "$SB/vendor/$mod" "${prune[@]}" -type f -print | sort)
+			grep -q '\.go$' <<<"$files" || continue
+			printf '\n%s\n%s %s\n%s\n' "$(printf '=%.0s' {1..72})" "$mod" "$ver" "$(printf '=%.0s' {1..72})"
+			n=0
+			while read -r f; do
+				case ${f##*/} in [Ll][Ii][Cc][Ee][Nn][CcSs][Ee]* | [Cc][Oo][Pp][Yy][Ii][Nn][Gg]* | [Nn][Oo][Tt][Ii][Cc][Ee]* | [Pp][Aa][Tt][Ee][Nn][Tt][Ss]*) ;; *) continue ;; esac
+				n=$((n + 1))
+				rel=${f#"$SB/vendor/"}
+				sum=$(tr -d '\r' <"$f" | sha256sum | cut -c1-64)
+				if [ -n "${seen[$sum]:-}" ]; then
+					printf '\n--- %s\n\nThe same text as %s above.\n' "$rel" "${seen[$sum]}"
+				else
+					seen[$sum]=$rel
+					printf '\n--- %s\n\n' "$rel"
+					tr -d '\r' <"$f" | awk 1
+				fi
+			done <<<"$files"
+			[ "$n" -gt 0 ] || { echo "$mod: no licence file in vendor/" >&2; return 1; }
+		done
+	} >"$1"
+}
 
 # sum <archive> puts the archive's SHA-256 in place of its old line in
 # SHA256SUMS.
@@ -121,6 +167,7 @@ if [ -z "$LOCAL" ]; then
 	find "$SB/vendor" -type d -empty -delete
 	rm "$W/used"
 fi
+notices "$W/THIRD_PARTY_NOTICES"
 if [ -n "$SRC" ]; then
 	name=chantey-$VERSION-src
 	echo "packing $name"
@@ -137,7 +184,7 @@ for arch in $ARCHES; do
 	echo "building $name"
 	(cd "$SB" && CGO_ENABLED=0 GOOS=linux GOARCH=$arch go build -mod=vendor -trimpath -buildvcs=false -tags "$TAGS" \
 		-ldflags "$LDFLAGS" -o "$W/$name/chantey" ./cmd/sing-box)
-	cp "$HERE/LICENSE" "$HERE/NOTICE" "$W/$name/"
+	cp "$HERE/LICENSE" "$HERE/NOTICE" "$W/THIRD_PARTY_NOTICES" "$W/$name/"
 	tar -C "$W" --owner=0 --group=0 --numeric-owner --mtime=@0 --sort=name -cf - "$name" | gzip -n >"$OUT/$name.tar.gz"
 	sum "$name.tar.gz"
 	rm -rf "${W:?}/$name"

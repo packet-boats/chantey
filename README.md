@@ -56,7 +56,10 @@ linux/amd64 and linux/arm64 builds use, and sing-box then builds from the
 patched modules and `vendor/` with CGO off, so the binary is static and
 runs on glibc and musl systems alike. Each
 architecture gets `dist/chantey-<version>-linux-<arch>.tar.gz` with
-`chantey`, `LICENSE` and `NOTICE`, and `dist/SHA256SUMS` lists them. The
+`chantey`, `LICENSE`, `NOTICE` and `THIRD_PARTY_NOTICES`, and
+`dist/SHA256SUMS` lists them. `THIRD_PARTY_NOTICES` holds the license files
+of every vendored module built into the binary, each text once; sing-box
+and the patched modules are in `NOTICE`. The
 build leaves out timestamps and paths, so the same inputs give the same
 archives.
 
@@ -86,8 +89,8 @@ archive rebuilds the same archives.
 
 A new upstream release gets a directory of its own, with the series
 rebased onto it; `build.sh` builds the newest one unless `-b` names
-another. A change to the patches or the Go release of a released base
-raises `<n>`.
+another. A change to the patches, to the Go release or to what the
+archives hold, for a released base, raises `<n>`.
 
 ## New sing-box releases
 

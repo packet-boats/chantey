@@ -130,7 +130,7 @@ jobs:
           [ -f "dist/chantey-$version-src.tar.gz" ] || { echo "$TAG does not match the version in patches/" >&2; exit 1; }
           {
             printf 'Chantey %s: sing-box %s with the patches in `patches/%s`.\n\n' "$version" "$base" "$base"
-            printf -- '- `chantey-%s-linux-amd64.tar.gz`, `chantey-%s-linux-arm64.tar.gz`: the static binary with `LICENSE` and `NOTICE`.\n' "$version" "$version"
+            printf -- '- `chantey-%s-linux-amd64.tar.gz`, `chantey-%s-linux-arm64.tar.gz`: the static binary with `LICENSE`, `NOTICE` and `THIRD_PARTY_NOTICES`.\n' "$version" "$version"
             printf -- '- `chantey-%s-src.tar.gz`: the complete source these are built from. Unpacked, `./build.sh -l` builds the same archives.\n' "$version"
             printf -- '- `SHA256SUMS`: the SHA-256 of each.\n'
           } >"$RUNNER_TEMP/notes.md"
