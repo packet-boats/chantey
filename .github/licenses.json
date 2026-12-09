@@ -1,0 +1,11 @@
+{
+  "about": "Policy of the CI license check (.github/tools, cichecks licenses). Chantey is licensed under GPL-3.0-or-later, so every module built into it must be under a license that version 3 of the GPL can be combined with. Only the licenses under allow_licenses pass. Any other, or one the check cannot recognise, fails until someone reviews the module and adds it under exceptions with the license it is used under and why. GPL-3.0-only is left out on purpose: such a module would keep Chantey from being offered under later versions of the GPL, which is a decision to make, not a default.",
+  "deny_licenses": [],
+  "allow_licenses": [
+    "0BSD", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "BSL-1.0", "CC0-1.0", "ISC", "MIT", "MIT-0", "MPL-2.0",
+    "Unlicense", "Zlib", "GPL-2.0-or-later", "GPL-3.0-or-later", "LGPL-2.1-only", "LGPL-2.1-or-later",
+    "LGPL-3.0-only", "LGPL-3.0-or-later"
+  ],
+  "deny_modules": [],
+  "exceptions": {}
+}

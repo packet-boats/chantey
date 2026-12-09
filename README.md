@@ -141,3 +141,8 @@ Whoever receives a Chantey binary may also receive its corresponding
 source under the GPL: the source archive of the same version, which each
 release carries and which holds it complete, or this repository at the
 commit that built it, which pins every upstream source by commit.
+
+CI checks that every module built in, for both architectures, is under a
+license that GPL-3.0-or-later can be combined with (`.github/licenses.json`),
+that every action is pinned to a commit, and that every commit of a pull
+request is signed off.
