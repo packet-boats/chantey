@@ -120,8 +120,8 @@ spell it may need turning back on in the Actions tab.
 
 ```sh
 ./build.sh -a amd64                      # leaves the patched sources in work/<base>/
-cd work/1.14.4/sing-box && git add -A && git commit -m wip   # then edit, test and commit
-git format-patch --zero-commit -N --no-signature -o ../../../patches/1.14.4/sing-box c005f353..HEAD
+cd work/1.14.9/sing-box && git add -A && git commit -m wip   # then edit, test and commit
+git format-patch --zero-commit -N --no-signature -o ../../../patches/1.14.9/sing-box 45705f2f..HEAD
 ```
 
 `build.sh` applies the patches without committing, so commit them in the

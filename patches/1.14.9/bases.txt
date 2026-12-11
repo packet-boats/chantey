@@ -1,0 +1,9 @@
+# The upstream sources this series applies to: the directory the build
+# clones each into, its repository, the commit, and the Go module it
+# stands in for in sing-box's go.mod (- for sing-box itself). The commits
+# are sing-box v1.14.9 and the module versions its go.mod pins.
+sing-box     https://github.com/SagerNet/sing-box.git     45705f2fd5aaece9b64ee55802b5ec04e658c6a0  -
+sing-quic    https://github.com/SagerNet/sing-quic.git    a512d1004402f29e00a07249077335253adf1445  github.com/sagernet/sing-quic
+sing-vmess   https://github.com/SagerNet/sing-vmess.git   f97239c0f17eb5f86b032be7631c423fd543227b  github.com/sagernet/sing-vmess
+sing-snell   https://github.com/SagerNet/sing-snell.git   408285b2f496b79fb0cc2b75e8fd09b7133a7364  github.com/sagernet/sing-snell
+sing-anytls  https://github.com/anytls/sing-anytls.git    130d2e61b8895727bfed4942c535e91b246a9603  github.com/anytls/sing-anytls
