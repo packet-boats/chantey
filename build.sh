@@ -13,8 +13,10 @@
 # architecture -a names) use. sing-box then builds from the patched
 # modules and vendor/ with CGO off, so the binary is static. Each
 # architecture gets <out>/chantey-<version>-linux-<arch>.tar.gz, holding
-# chantey, LICENSE, NOTICE and THIRD_PARTY_NOTICES (the licence files of
-# the vendored modules built in), and its SHA-256 goes to <out>/SHA256SUMS.
+# chantey, LICENSE, NOTICE (with <version> filled in, so it names the
+# source archive of the same version) and THIRD_PARTY_NOTICES (the licence
+# files of the vendored modules built in), and its SHA-256 goes to
+# <out>/SHA256SUMS.
 # -t runs the tests of every patched package first. -s also packs the
 # complete source the binaries are built from as
 # <out>/chantey-<version>-src.tar.gz: this script, the patches and the
@@ -184,7 +186,9 @@ for arch in $ARCHES; do
 	echo "building $name"
 	(cd "$SB" && CGO_ENABLED=0 GOOS=linux GOARCH=$arch go build -mod=vendor -trimpath -buildvcs=false -tags "$TAGS" \
 		-ldflags "$LDFLAGS" -o "$W/$name/chantey" ./cmd/sing-box)
-	cp "$HERE/LICENSE" "$HERE/NOTICE" "$W/THIRD_PARTY_NOTICES" "$W/$name/"
+	cp "$HERE/LICENSE" "$W/THIRD_PARTY_NOTICES" "$W/$name/"
+	sed "s/<version>/$VERSION/g" "$HERE/NOTICE" >"$W/$name/NOTICE"
+	chmod 644 "$W/$name/NOTICE"
 	tar -C "$W" --owner=0 --group=0 --numeric-owner --mtime=@0 --sort=name -cf - "$name" | gzip -n >"$OUT/$name.tar.gz"
 	sum "$name.tar.gz"
 	rm -rf "${W:?}/$name"

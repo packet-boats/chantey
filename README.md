@@ -141,9 +141,15 @@ SHA-256, and that manifest is signed offline from `SHA256SUMS`.
 ## Distributing
 
 Whoever receives a Chantey binary may also receive its corresponding
-source under the GPL: the source archive of the same version, which each
-release carries and which holds it complete, or this repository at the
-commit that built it, which pins every upstream source by commit.
+source under the GPL: the source archive of the same version,
+`chantey-<version>-src.tar.gz`, which each release publishes next to the
+binaries and which holds it complete, or this repository at the commit
+that built it, which pins every upstream source by commit. Each binary
+archive's `NOTICE` names its source archive and the release it is
+published on, so a binary fetched on its own still says where its source
+is. Releases and their source archives are never deleted: the source of
+every version Catboat has shipped stays online for at least three years
+after that version was last offered.
 
 CI checks that every module built in, for both architectures, is under a
 license that GPL-3.0-or-later can be combined with (`.github/licenses.json`),

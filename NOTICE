@@ -4,8 +4,13 @@ upstream sources with the patches in this repository. Chantey is not
 sing-box, and Packet Boats is not associated with sing-box's authors.
 
 Chantey is licensed under the GNU General Public License, version 3 or
-(at your option) any later version; the licence text is in LICENSE. The
-upstream notices follow.
+(at your option) any later version; the licence text is in LICENSE.
+
+The complete source of this build is chantey-<version>-src.tar.gz,
+published next to it at
+https://github.com/packet-boats/chantey/releases/tag/v<version>
+
+The upstream notices follow.
 
 ----------------------------------------------------------------------
 sing-box
