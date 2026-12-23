@@ -1,0 +1,675 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "packet-boats[bot]"
+ <346322443+packet-boats[bot]@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 17:50:00 +0000
+Subject: [PATCH] ssmapi: route the users of a shared inbound by route tag
+
+An SSM user can carry a route tag: "routeTag" in POST and PUT
+/server/v1/users, shown by GET. Once a user with a tag has
+authenticated, the router treats its connections as if they came in on
+an inbound of that tag, before any rule matches. Several routes can so
+share one listener, and the login picks the route: each route's rules
+match its own tag, connection tracking reports it as the inbound, and
+it works for every inbound the SSM API manages. A user without a tag
+keeps the inbound's own tag. The router gets the tags before the
+inbound gets the new user list, so a user's first connection already
+carries its tag, and gets the old tags back if the inbound refuses the
+list. A PUT without routeTag keeps the tag; an empty one removes it.
+The SSM cache keeps the tags.
+
+Co-Authored-By: Claude <noreply@anthropic.com>
+---
+ adapter/ssm.go                 |  10 ++
+ route/route.go                 |   2 +
+ route/router.go                |  33 +++++++
+ route/router_route_tag_test.go |  51 +++++++++++
+ service/ssmapi/api.go          |  17 ++--
+ service/ssmapi/cache.go        |  12 ++-
+ service/ssmapi/server.go       |   3 +-
+ service/ssmapi/user.go         |  77 ++++++++++++++--
+ service/ssmapi/user_test.go    | 162 +++++++++++++++++++++++++++++++++
+ 9 files changed, 349 insertions(+), 18 deletions(-)
+ create mode 100644 route/router_route_tag_test.go
+ create mode 100644 service/ssmapi/user_test.go
+
+diff --git a/adapter/ssm.go b/adapter/ssm.go
+index caab92214..8ce3e6987 100644
+--- a/adapter/ssm.go
++++ b/adapter/ssm.go
+@@ -16,3 +16,13 @@ type SSMTracker interface {
+ 	TrackConnection(conn net.Conn, metadata InboundContext) net.Conn
+ 	TrackPacketConnection(conn N.PacketConn, metadata InboundContext) N.PacketConn
+ }
++
++// SSMRouteTagger routes the connections of an SSM-managed inbound's users
++// by route tag: once a user with a tag has authenticated, the router treats
++// its connections as if they came in on an inbound of that tag, so several
++// sets of route rules can share one listener. The router implements it.
++type SSMRouteTagger interface {
++	// SetRouteTags replaces the route tags of the users of inbound, by
++	// user name. Users without a tag keep the inbound's own tag.
++	SetRouteTags(inbound string, tags map[string]string)
++}
+diff --git a/route/route.go b/route/route.go
+index 729deba24..7439d5dca 100644
+--- a/route/route.go
++++ b/route/route.go
+@@ -87,6 +87,7 @@ func (r *Router) routeConnection(ctx context.Context, conn net.Conn, metadata ad
+ 		injectable.NewConnection(ctx, conn, metadata, onClose)
+ 		return nil
+ 	}
++	r.applyRouteTag(&metadata)
+ 	metadata.Network = N.NetworkTCP
+ 	switch metadata.Destination.Fqdn {
+ 	case mux.Destination.Fqdn:
+@@ -256,6 +257,7 @@ func (r *Router) routePacketConnection(ctx context.Context, conn N.PacketConn, m
+ 		injectable.NewPacketConnection(ctx, conn, metadata, onClose)
+ 		return nil
+ 	}
++	r.applyRouteTag(&metadata)
+ 	// TODO: move to UoT
+ 	metadata.Network = N.NetworkUDP
+ 
+diff --git a/route/router.go b/route/router.go
+index 333366ff5..e3481e8bc 100644
+--- a/route/router.go
++++ b/route/router.go
+@@ -53,6 +53,8 @@ type Router struct {
+ 	pauseManager                 pause.Manager
+ 	trackers                     []adapter.ConnectionTracker
+ 	platformInterface            adapter.PlatformInterface
++	routeTagAccess               sync.RWMutex
++	routeTags                    map[string]map[string]string
+ }
+ 
+ func NewRouter(ctx context.Context, logFactory log.Factory, options option.RouteOptions, dnsOptions option.DNSOptions) *Router {
+@@ -266,6 +268,37 @@ func (r *Router) Rules() []adapter.Rule {
+ 	return r.rules
+ }
+ 
++var _ adapter.SSMRouteTagger = (*Router)(nil)
++
++// SetRouteTags replaces the route tags of an SSM-managed inbound's users.
++// The map is kept as given and must not change afterwards.
++func (r *Router) SetRouteTags(inbound string, tags map[string]string) {
++	r.routeTagAccess.Lock()
++	defer r.routeTagAccess.Unlock()
++	if len(tags) == 0 {
++		delete(r.routeTags, inbound)
++		return
++	}
++	if r.routeTags == nil {
++		r.routeTags = make(map[string]map[string]string)
++	}
++	r.routeTags[inbound] = tags
++}
++
++// applyRouteTag gives an authenticated user's connection its route tag as
++// the inbound that route rules match.
++func (r *Router) applyRouteTag(metadata *adapter.InboundContext) {
++	if metadata.User == "" {
++		return
++	}
++	r.routeTagAccess.RLock()
++	tags := r.routeTags[metadata.Inbound]
++	r.routeTagAccess.RUnlock()
++	if tag, loaded := tags[metadata.User]; loaded {
++		metadata.Inbound = tag
++	}
++}
++
+ func (r *Router) AppendTracker(tracker adapter.ConnectionTracker) {
+ 	r.trackers = append(r.trackers, tracker)
+ }
+diff --git a/route/router_route_tag_test.go b/route/router_route_tag_test.go
+new file mode 100644
+index 000000000..469cdacdc
+--- /dev/null
++++ b/route/router_route_tag_test.go
+@@ -0,0 +1,51 @@
++package route
++
++import (
++	"testing"
++
++	"github.com/sagernet/sing-box/adapter"
++
++	"github.com/stretchr/testify/require"
++)
++
++func TestRouteTags(t *testing.T) {
++	t.Parallel()
++	r := &Router{}
++	apply := func(inbound, user string) string {
++		metadata := adapter.InboundContext{Inbound: inbound, User: user}
++		r.applyRouteTag(&metadata)
++		return metadata.Inbound
++	}
++	require.Equal(t, "lsn", apply("lsn", "a@r1"), "no tags yet")
++	r.SetRouteTags("lsn", map[string]string{"a@r1": "ingress-r1", "a@r2": "ingress-r2"})
++	require.Equal(t, "ingress-r1", apply("lsn", "a@r1"))
++	require.Equal(t, "ingress-r2", apply("lsn", "a@r2"))
++	require.Equal(t, "lsn", apply("lsn", "b@r1"), "a user without a tag keeps the inbound's tag")
++	require.Equal(t, "lsn", apply("lsn", ""), "a connection without a user keeps the inbound's tag")
++	require.Equal(t, "other", apply("other", "a@r1"), "tags belong to one inbound")
++	r.SetRouteTags("other", map[string]string{"a@r1": "ingress-r9"})
++	require.Equal(t, "ingress-r9", apply("other", "a@r1"))
++	require.Equal(t, "ingress-r1", apply("lsn", "a@r1"), "setting one inbound's tags leaves the others")
++	r.SetRouteTags("lsn", nil)
++	require.Equal(t, "lsn", apply("lsn", "a@r1"), "an empty map removes the inbound's tags")
++	require.Equal(t, "ingress-r9", apply("other", "a@r1"))
++}
++
++func TestRouteTagsConcurrent(t *testing.T) {
++	t.Parallel()
++	r := &Router{}
++	done := make(chan struct{})
++	go func() {
++		defer close(done)
++		for i := 0; i < 1000; i++ {
++			r.SetRouteTags("lsn", map[string]string{"a": "ingress-r1"})
++			r.SetRouteTags("lsn", nil)
++		}
++	}()
++	for i := 0; i < 1000; i++ {
++		metadata := adapter.InboundContext{Inbound: "lsn", User: "a"}
++		r.applyRouteTag(&metadata)
++		require.Contains(t, []string{"lsn", "ingress-r1"}, metadata.Inbound)
++	}
++	<-done
++}
+diff --git a/service/ssmapi/api.go b/service/ssmapi/api.go
+index c01e1c17f..664f46a86 100644
+--- a/service/ssmapi/api.go
++++ b/service/ssmapi/api.go
+@@ -53,6 +53,7 @@ func (s *APIServer) getServerInfo(writer http.ResponseWriter, request *http.Requ
+ type UserObject struct {
+ 	UserName        string `json:"username"`
+ 	Password        string `json:"uPSK,omitempty"`
++	RouteTag        string `json:"routeTag,omitempty"`
+ 	DownlinkBytes   int64  `json:"downlinkBytes"`
+ 	UplinkBytes     int64  `json:"uplinkBytes"`
+ 	DownlinkPackets int64  `json:"downlinkPackets"`
+@@ -71,6 +72,7 @@ func (s *APIServer) addUser(writer http.ResponseWriter, request *http.Request) {
+ 	var addRequest struct {
+ 		UserName string `json:"username"`
+ 		Password string `json:"uPSK"`
++		RouteTag string `json:"routeTag"`
+ 	}
+ 	err := render.DecodeJSON(request.Body, &addRequest)
+ 	if err != nil {
+@@ -78,7 +80,7 @@ func (s *APIServer) addUser(writer http.ResponseWriter, request *http.Request) {
+ 		render.PlainText(writer, request, err.Error())
+ 		return
+ 	}
+-	err = s.user.Add(addRequest.UserName, addRequest.Password)
++	err = s.user.Add(addRequest.UserName, addRequest.Password, addRequest.RouteTag)
+ 	if err != nil {
+ 		render.Status(request, http.StatusBadRequest)
+ 		render.PlainText(writer, request, err.Error())
+@@ -93,7 +95,7 @@ func (s *APIServer) getUser(writer http.ResponseWriter, request *http.Request) {
+ 		writer.WriteHeader(http.StatusBadRequest)
+ 		return
+ 	}
+-	uPSK, loaded := s.user.Get(userName)
++	uPSK, routeTag, loaded := s.user.Get(userName)
+ 	if !loaded {
+ 		writer.WriteHeader(http.StatusNotFound)
+ 		return
+@@ -101,6 +103,7 @@ func (s *APIServer) getUser(writer http.ResponseWriter, request *http.Request) {
+ 	user := UserObject{
+ 		UserName: userName,
+ 		Password: uPSK,
++		RouteTag: routeTag,
+ 	}
+ 	s.traffic.ReadUser(&user)
+ 	render.JSON(writer, request, user)
+@@ -113,7 +116,8 @@ func (s *APIServer) updateUser(writer http.ResponseWriter, request *http.Request
+ 		return
+ 	}
+ 	var updateRequest struct {
+-		Password string `json:"uPSK"`
++		Password string  `json:"uPSK"`
++		RouteTag *string `json:"routeTag"`
+ 	}
+ 	err := render.DecodeJSON(request.Body, &updateRequest)
+ 	if err != nil {
+@@ -121,12 +125,12 @@ func (s *APIServer) updateUser(writer http.ResponseWriter, request *http.Request
+ 		render.PlainText(writer, request, err.Error())
+ 		return
+ 	}
+-	_, loaded := s.user.Get(userName)
++	_, _, loaded := s.user.Get(userName)
+ 	if !loaded {
+ 		writer.WriteHeader(http.StatusNotFound)
+ 		return
+ 	}
+-	err = s.user.Update(userName, updateRequest.Password)
++	err = s.user.Update(userName, updateRequest.Password, updateRequest.RouteTag)
+ 	if err != nil {
+ 		render.Status(request, http.StatusBadRequest)
+ 		render.PlainText(writer, request, err.Error())
+@@ -141,7 +145,7 @@ func (s *APIServer) deleteUser(writer http.ResponseWriter, request *http.Request
+ 		writer.WriteHeader(http.StatusBadRequest)
+ 		return
+ 	}
+-	_, loaded := s.user.Get(userName)
++	_, _, loaded := s.user.Get(userName)
+ 	if !loaded {
+ 		writer.WriteHeader(http.StatusNotFound)
+ 		return
+@@ -162,6 +166,7 @@ func (s *APIServer) getStats(writer http.ResponseWriter, request *http.Request)
+ 	s.traffic.ReadUsers(users, requireClear)
+ 	for i := range users {
+ 		users[i].Password = ""
++		users[i].RouteTag = ""
+ 	}
+ 	uplinkBytes, downlinkBytes, uplinkPackets, downlinkPackets, tcpSessions, udpSessions := s.traffic.ReadGlobal(requireClear)
+ 
+diff --git a/service/ssmapi/cache.go b/service/ssmapi/cache.go
+index 38552f1c8..4198f3d1b 100644
+--- a/service/ssmapi/cache.go
++++ b/service/ssmapi/cache.go
+@@ -30,6 +30,7 @@ type EndpointCache struct {
+ 	UserTCPSessions       *badjson.TypedMap[string, int64]  `json:"user_tcp_sessions"`
+ 	UserUDPSessions       *badjson.TypedMap[string, int64]  `json:"user_udp_sessions"`
+ 	Users                 *badjson.TypedMap[string, string] `json:"users"`
++	RouteTags             *badjson.TypedMap[string, string] `json:"route_tags,omitempty"`
+ }
+ 
+ func (s *Service) loadCache() error {
+@@ -118,7 +119,8 @@ func (s *Service) decodeCache(cacheBinary []byte) error {
+ 			continue
+ 		}
+ 		userManager.usersMap = typedMap(entry.Value.Users)
+-		_ = userManager.postUpdate(false)
++		userManager.routeTags = typedMap(entry.Value.RouteTags)
++		_ = userManager.postUpdate(false, nil)
+ 	}
+ 	return nil
+ }
+@@ -134,6 +136,7 @@ func (s *Service) encodeCache() ([]byte, error) {
+ 			userTCPSessions     = new(badjson.TypedMap[string, int64])
+ 			userUDPSessions     = new(badjson.TypedMap[string, int64])
+ 			userMap             = new(badjson.TypedMap[string, string])
++			routeTagMap         *badjson.TypedMap[string, string]
+ 		)
+ 		for user, uplink := range traffic.userUplink {
+ 			if uplink.Load() > 0 {
+@@ -173,6 +176,12 @@ func (s *Service) encodeCache() ([]byte, error) {
+ 					userMap.Put(username, password)
+ 				}
+ 			}
++			for username, routeTag := range userManager.routeTags {
++				if routeTagMap == nil {
++					routeTagMap = new(badjson.TypedMap[string, string])
++				}
++				routeTagMap.Put(username, routeTag)
++			}
+ 		}
+ 		endpoints.Put(tag, &EndpointCache{
+ 			GlobalUplink:          traffic.globalUplink.Load(),
+@@ -188,6 +197,7 @@ func (s *Service) encodeCache() ([]byte, error) {
+ 			UserTCPSessions:       sortTypedMap(userTCPSessions),
+ 			UserUDPSessions:       sortTypedMap(userUDPSessions),
+ 			Users:                 sortTypedMap(userMap),
++			RouteTags:             sortTypedMap(routeTagMap),
+ 		})
+ 	}
+ 	var buffer bytes.Buffer
+diff --git a/service/ssmapi/server.go b/service/ssmapi/server.go
+index 381b4d604..668d26f11 100644
+--- a/service/ssmapi/server.go
++++ b/service/ssmapi/server.go
+@@ -62,6 +62,7 @@ func NewService(ctx context.Context, logger log.ContextLogger, tag string, optio
+ 		cachePath: options.CachePath,
+ 	}
+ 	inboundManager := service.FromContext[adapter.InboundManager](ctx)
++	tagger, _ := service.FromContext[adapter.Router](ctx).(adapter.SSMRouteTagger)
+ 	if options.Servers.Size() == 0 {
+ 		return nil, E.New("missing servers")
+ 	}
+@@ -76,7 +77,7 @@ func NewService(ctx context.Context, logger log.ContextLogger, tag string, optio
+ 		}
+ 		traffic := NewTrafficManager()
+ 		managedServer.SetTracker(traffic)
+-		user := NewUserManager(managedServer, traffic)
++		user := NewUserManager(managedServer, traffic, tagger)
+ 		chiRouter.Route(entry.Key, NewAPIServer(logger, traffic, user).Route)
+ 		s.traffics[entry.Key] = traffic
+ 		s.users[entry.Key] = user
+diff --git a/service/ssmapi/user.go b/service/ssmapi/user.go
+index e30e170c7..347fbf234 100644
+--- a/service/ssmapi/user.go
++++ b/service/ssmapi/user.go
+@@ -10,27 +10,36 @@ import (
+ type UserManager struct {
+ 	access         sync.Mutex
+ 	usersMap       map[string]string
++	routeTags      map[string]string
+ 	server         adapter.ManagedSSMServer
+ 	trafficManager *TrafficManager
++	tagger         adapter.SSMRouteTagger
+ }
+ 
+-func NewUserManager(inbound adapter.ManagedSSMServer, trafficManager *TrafficManager) *UserManager {
++func NewUserManager(inbound adapter.ManagedSSMServer, trafficManager *TrafficManager, tagger adapter.SSMRouteTagger) *UserManager {
+ 	return &UserManager{
+ 		usersMap:       make(map[string]string),
++		routeTags:      make(map[string]string),
+ 		server:         inbound,
+ 		trafficManager: trafficManager,
++		tagger:         tagger,
+ 	}
+ }
+ 
+-func (m *UserManager) postUpdate(updated bool) error {
++// postUpdate hands the user list to the inbound. The route tags go to the
++// router first, so a user's first connection already takes its tag; if the
++// inbound refuses the list, the router gets the tags of the old list back.
++func (m *UserManager) postUpdate(updated bool, oldTags map[string]string) error {
+ 	users := make([]string, 0, len(m.usersMap))
+ 	uPSKs := make([]string, 0, len(m.usersMap))
+ 	for username, password := range m.usersMap {
+ 		users = append(users, username)
+ 		uPSKs = append(uPSKs, password)
+ 	}
++	m.setRouteTags(m.routeTags)
+ 	err := m.server.UpdateUsers(users, uPSKs)
+ 	if err != nil {
++		m.setRouteTags(oldTags)
+ 		return err
+ 	}
+ 	if updated {
+@@ -39,6 +48,25 @@ func (m *UserManager) postUpdate(updated bool) error {
+ 	return nil
+ }
+ 
++func (m *UserManager) setRouteTags(tags map[string]string) {
++	if m.tagger == nil {
++		return
++	}
++	copied := make(map[string]string, len(tags))
++	for username, tag := range tags {
++		copied[username] = tag
++	}
++	m.tagger.SetRouteTags(m.server.Tag(), copied)
++}
++
++func (m *UserManager) copyRouteTags() map[string]string {
++	copied := make(map[string]string, len(m.routeTags))
++	for username, tag := range m.routeTags {
++		copied[username] = tag
++	}
++	return copied
++}
++
+ func (m *UserManager) List() []*UserObject {
+ 	m.access.Lock()
+ 	defer m.access.Unlock()
+@@ -48,12 +76,13 @@ func (m *UserManager) List() []*UserObject {
+ 		users = append(users, &UserObject{
+ 			UserName: username,
+ 			Password: password,
++			RouteTag: m.routeTags[username],
+ 		})
+ 	}
+ 	return users
+ }
+ 
+-func (m *UserManager) Add(username string, password string) error {
++func (m *UserManager) Add(username string, password string, routeTag string) error {
+ 	m.access.Lock()
+ 	defer m.access.Unlock()
+ 	if _, found := m.usersMap[username]; found {
+@@ -62,40 +91,62 @@ func (m *UserManager) Add(username string, password string) error {
+ 	if password == "" {
+ 		return E.New("missing credential for user ", username)
+ 	}
++	if routeTag != "" && m.tagger == nil {
++		return E.New("route tags are not supported")
++	}
++	oldTags := m.copyRouteTags()
+ 	m.usersMap[username] = password
+-	err := m.postUpdate(true)
++	if routeTag != "" {
++		m.routeTags[username] = routeTag
++	}
++	err := m.postUpdate(true, oldTags)
+ 	if err != nil {
+ 		// The inbound refused the new list and kept the old one; keep the
+ 		// manager in step, or every later change would carry the bad entry.
+ 		delete(m.usersMap, username)
++		m.routeTags = oldTags
+ 	}
+ 	return err
+ }
+ 
+-func (m *UserManager) Get(username string) (string, bool) {
++func (m *UserManager) Get(username string) (string, string, bool) {
+ 	m.access.Lock()
+ 	defer m.access.Unlock()
+ 	if password, found := m.usersMap[username]; found {
+-		return password, true
++		return password, m.routeTags[username], true
+ 	}
+-	return "", false
++	return "", "", false
+ }
+ 
+-func (m *UserManager) Update(username string, password string) error {
++// Update changes a user's credential and, when routeTag is not nil, its
++// route tag (an empty tag removes it).
++func (m *UserManager) Update(username string, password string, routeTag *string) error {
+ 	m.access.Lock()
+ 	defer m.access.Unlock()
+ 	if password == "" {
+ 		return E.New("missing credential for user ", username)
+ 	}
++	if routeTag != nil && *routeTag != "" && m.tagger == nil {
++		return E.New("route tags are not supported")
++	}
++	oldTags := m.copyRouteTags()
+ 	oldPassword, loaded := m.usersMap[username]
+ 	m.usersMap[username] = password
+-	err := m.postUpdate(true)
++	if routeTag != nil {
++		if *routeTag == "" {
++			delete(m.routeTags, username)
++		} else {
++			m.routeTags[username] = *routeTag
++		}
++	}
++	err := m.postUpdate(true, oldTags)
+ 	if err != nil {
+ 		if loaded {
+ 			m.usersMap[username] = oldPassword
+ 		} else {
+ 			delete(m.usersMap, username)
+ 		}
++		m.routeTags = oldTags
+ 	}
+ 	return err
+ }
+@@ -103,6 +154,12 @@ func (m *UserManager) Update(username string, password string) error {
+ func (m *UserManager) Delete(username string) error {
+ 	m.access.Lock()
+ 	defer m.access.Unlock()
++	oldTags := m.copyRouteTags()
+ 	delete(m.usersMap, username)
+-	return m.postUpdate(true)
++	delete(m.routeTags, username)
++	err := m.postUpdate(true, oldTags)
++	if err != nil {
++		m.routeTags = oldTags
++	}
++	return err
+ }
+diff --git a/service/ssmapi/user_test.go b/service/ssmapi/user_test.go
+new file mode 100644
+index 000000000..9fb184462
+--- /dev/null
++++ b/service/ssmapi/user_test.go
+@@ -0,0 +1,162 @@
++package ssmapi
++
++import (
++	"errors"
++	"io"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"sync"
++	"testing"
++
++	"github.com/sagernet/sing-box/adapter"
++	"github.com/sagernet/sing-box/log"
++
++	"github.com/go-chi/chi/v5"
++	"github.com/stretchr/testify/require"
++)
++
++type fakeServer struct {
++	tagger  *fakeTagger
++	refuse  string // a credential the server refuses
++	users   map[string]string
++	tagSeen map[string]string // the router's tags when the server got its list
++}
++
++func (s *fakeServer) Start(adapter.StartStage, *adapter.Scope) error { return nil }
++func (s *fakeServer) Type() string                                  { return "fake" }
++func (s *fakeServer) Tag() string                                   { return "lsn" }
++func (s *fakeServer) SetTracker(adapter.SSMTracker)                 {}
++
++func (s *fakeServer) UpdateUsers(users []string, uPSKs []string) error {
++	for _, uPSK := range uPSKs {
++		if uPSK == s.refuse {
++			return errors.New("refused")
++		}
++	}
++	s.users = make(map[string]string)
++	for i, user := range users {
++		s.users[user] = uPSKs[i]
++	}
++	s.tagSeen = s.tagger.get("lsn")
++	return nil
++}
++
++type fakeTagger struct {
++	access sync.Mutex
++	tags   map[string]map[string]string
++}
++
++func (f *fakeTagger) SetRouteTags(inbound string, tags map[string]string) {
++	f.access.Lock()
++	defer f.access.Unlock()
++	if f.tags == nil {
++		f.tags = make(map[string]map[string]string)
++	}
++	f.tags[inbound] = tags
++}
++
++func (f *fakeTagger) get(inbound string) map[string]string {
++	f.access.Lock()
++	defer f.access.Unlock()
++	return f.tags[inbound]
++}
++
++func newTestManager() (*UserManager, *fakeServer, *fakeTagger) {
++	tagger := &fakeTagger{}
++	server := &fakeServer{tagger: tagger, refuse: "bad"}
++	return NewUserManager(server, NewTrafficManager(), tagger), server, tagger
++}
++
++func ptr(s string) *string { return &s }
++
++func TestUserManagerRouteTags(t *testing.T) {
++	t.Parallel()
++	m, server, tagger := newTestManager()
++	require.NoError(t, m.Add("a@r1", "k1", "ingress-r1"))
++	require.Equal(t, "ingress-r1", server.tagSeen["a@r1"], "the router has the tag before the inbound has the user")
++	require.NoError(t, m.Add("a@r2", "k2", "ingress-r2"))
++	require.NoError(t, m.Add("plain", "k3", ""))
++	require.Equal(t, map[string]string{"a@r1": "ingress-r1", "a@r2": "ingress-r2"}, tagger.get("lsn"))
++	_, tag, loaded := m.Get("a@r2")
++	require.True(t, loaded)
++	require.Equal(t, "ingress-r2", tag)
++
++	// a refused add changes nothing, and leaves nothing behind
++	require.Error(t, m.Add("b@r1", "bad", "ingress-r1"))
++	require.NotContains(t, tagger.get("lsn"), "b@r1")
++	require.NotContains(t, server.users, "b@r1")
++	require.NoError(t, m.Add("b@r1", "k4", "ingress-r1"))
++
++	// update: nil keeps the tag, a tag moves it, "" removes it
++	require.NoError(t, m.Update("a@r1", "k1b", nil))
++	require.Equal(t, "ingress-r1", tagger.get("lsn")["a@r1"])
++	require.Equal(t, "k1b", server.users["a@r1"])
++	require.NoError(t, m.Update("a@r1", "k1b", ptr("ingress-r2")))
++	require.Equal(t, "ingress-r2", tagger.get("lsn")["a@r1"])
++	require.NoError(t, m.Update("a@r1", "k1b", ptr("")))
++	require.NotContains(t, tagger.get("lsn"), "a@r1")
++	// a refused update restores both the credential and the tag
++	require.NoError(t, m.Update("a@r1", "k1b", ptr("ingress-r1")))
++	require.Error(t, m.Update("a@r1", "bad", ptr("ingress-r2")))
++	require.Equal(t, "ingress-r1", tagger.get("lsn")["a@r1"])
++	password, tag, _ := m.Get("a@r1")
++	require.Equal(t, "k1b", password)
++	require.Equal(t, "ingress-r1", tag)
++
++	require.NoError(t, m.Delete("a@r2"))
++	require.NotContains(t, tagger.get("lsn"), "a@r2")
++	require.NotContains(t, server.users, "a@r2")
++	for _, user := range m.List() {
++		if user.UserName == "a@r1" {
++			require.Equal(t, "ingress-r1", user.RouteTag)
++		}
++	}
++}
++
++func TestUserManagerWithoutTagger(t *testing.T) {
++	t.Parallel()
++	server := &fakeServer{tagger: &fakeTagger{}}
++	m := NewUserManager(server, NewTrafficManager(), nil)
++	require.NoError(t, m.Add("a", "k1", ""))
++	require.Error(t, m.Add("b", "k2", "ingress-r1"))
++	require.NotContains(t, server.users, "b")
++}
++
++func TestAPIRouteTag(t *testing.T) {
++	t.Parallel()
++	m, _, tagger := newTestManager()
++	router := chi.NewRouter()
++	NewAPIServer(log.NewNOPFactory().Logger(), m.trafficManager, m).Route(router)
++	server := httptest.NewServer(router)
++	defer server.Close()
++	do := func(method, path, body string) (int, string) {
++		request, err := http.NewRequest(method, server.URL+"/server/v1"+path, strings.NewReader(body))
++		require.NoError(t, err)
++		response, err := http.DefaultClient.Do(request)
++		require.NoError(t, err)
++		defer response.Body.Close()
++		content, _ := io.ReadAll(response.Body)
++		return response.StatusCode, string(content)
++	}
++	code, _ := do("POST", "/users", `{"username":"a@r1","uPSK":"k1","routeTag":"ingress-r1"}`)
++	require.Equal(t, http.StatusCreated, code)
++	code, body := do("GET", "/users/a@r1", "")
++	require.Equal(t, http.StatusOK, code)
++	require.Contains(t, body, `"routeTag":"ingress-r1"`)
++	code, body = do("GET", "/users", "")
++	require.Equal(t, http.StatusOK, code)
++	require.Contains(t, body, `"routeTag":"ingress-r1"`)
++	code, body = do("GET", "/stats", "")
++	require.Equal(t, http.StatusOK, code)
++	require.NotContains(t, body, "routeTag")
++	code, _ = do("PUT", "/users/a@r1", `{"uPSK":"k1b"}`)
++	require.Equal(t, http.StatusNoContent, code)
++	require.Equal(t, "ingress-r1", tagger.get("lsn")["a@r1"], "a PUT without routeTag keeps the tag")
++	code, _ = do("PUT", "/users/a@r1", `{"uPSK":"k1b","routeTag":"ingress-r2"}`)
++	require.Equal(t, http.StatusNoContent, code)
++	require.Equal(t, "ingress-r2", tagger.get("lsn")["a@r1"])
++	code, _ = do("DELETE", "/users/a@r1", "")
++	require.Equal(t, http.StatusNoContent, code)
++	require.Empty(t, tagger.get("lsn"))
++}

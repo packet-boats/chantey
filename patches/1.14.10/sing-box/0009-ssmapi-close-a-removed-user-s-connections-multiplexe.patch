@@ -1,0 +1,322 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "packet-boats[bot]"
+ <346322443+packet-boats[bot]@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 17:50:00 +0000
+Subject: [PATCH] ssmapi: close a removed user's connections, multiplexed
+ sessions too
+
+Deleting an SSM user now closes every connection its inbound tracked
+for it: TCP connections, UDP sessions and multiplexed sessions.
+Connection tracking sees the streams of a multiplexed session but not
+the session, so CloseConnection could not end it: the client kept
+opening streams after its user was removed, and once the user was
+added again those streams counted to the discarded counters, so their
+traffic went uncounted. A connection that authenticated just before
+its user was removed, and is tracked after it, is closed at once.
+
+Co-Authored-By: Claude <noreply@anthropic.com>
+---
+ service/ssmapi/traffic.go      | 105 +++++++++++++++++++++++++++++-
+ service/ssmapi/traffic_test.go | 113 +++++++++++++++++++++++++++++++++
+ service/ssmapi/user.go         |   7 +-
+ 3 files changed, 222 insertions(+), 3 deletions(-)
+ create mode 100644 service/ssmapi/traffic_test.go
+
+diff --git a/service/ssmapi/traffic.go b/service/ssmapi/traffic.go
+index 4a669adb4..fb5b551e1 100644
+--- a/service/ssmapi/traffic.go
++++ b/service/ssmapi/traffic.go
+@@ -1,6 +1,7 @@
+ package ssmapi
+ 
+ import (
++	"io"
+ 	"net"
+ 	"sync"
+ 	"sync/atomic"
+@@ -26,6 +27,9 @@ type TrafficManager struct {
+ 	userDownlinkPackets   map[string]*atomic.Int64
+ 	userTCPSessions       map[string]*atomic.Int64
+ 	userUDPSessions       map[string]*atomic.Int64
++	liveAccess            sync.Mutex
++	present               map[string]bool
++	live                  map[string]map[io.Closer]struct{}
+ }
+ 
+ func NewTrafficManager() *TrafficManager {
+@@ -36,10 +40,99 @@ func NewTrafficManager() *TrafficManager {
+ 		userDownlinkPackets: make(map[string]*atomic.Int64),
+ 		userTCPSessions:     make(map[string]*atomic.Int64),
+ 		userUDPSessions:     make(map[string]*atomic.Int64),
++		present:             make(map[string]bool),
++		live:                make(map[string]map[io.Closer]struct{}),
+ 	}
+ 	return manager
+ }
+ 
++// SetPresent records the users the inbound has now. A connection tracked
++// for a user that is not present (one that authenticated just before the
++// user was removed) is closed at once.
++func (s *TrafficManager) SetPresent(users []string) {
++	present := make(map[string]bool, len(users))
++	for _, user := range users {
++		present[user] = true
++	}
++	s.liveAccess.Lock()
++	s.present = present
++	s.liveAccess.Unlock()
++}
++
++// CloseUser closes every tracked connection of a user: its TCP connections,
++// UDP sessions and multiplexed sessions, whose streams the router sees but
++// whose outer connection it does not. It returns how many it closed.
++func (s *TrafficManager) CloseUser(user string) int {
++	s.liveAccess.Lock()
++	conns := s.live[user]
++	delete(s.live, user)
++	s.liveAccess.Unlock()
++	for conn := range conns {
++		conn.Close()
++	}
++	return len(conns)
++}
++
++// register adds a tracked connection, or reports false when its user is
++// gone.
++func (s *TrafficManager) register(user string, conn io.Closer) bool {
++	s.liveAccess.Lock()
++	defer s.liveAccess.Unlock()
++	if user != "" && !s.present[user] {
++		return false
++	}
++	conns := s.live[user]
++	if conns == nil {
++		conns = make(map[io.Closer]struct{})
++		s.live[user] = conns
++	}
++	conns[conn] = struct{}{}
++	return true
++}
++
++func (s *TrafficManager) unregister(user string, conn io.Closer) {
++	s.liveAccess.Lock()
++	defer s.liveAccess.Unlock()
++	if conns := s.live[user]; conns != nil {
++		delete(conns, conn)
++		if len(conns) == 0 {
++			delete(s.live, user)
++		}
++	}
++}
++
++type trackedConn struct {
++	*bufio.CounterConn
++	manager *TrafficManager
++	user    string
++	once    sync.Once
++}
++
++func (c *trackedConn) Close() error {
++	c.once.Do(func() { c.manager.unregister(c.user, c) })
++	return c.CounterConn.Close()
++}
++
++func (c *trackedConn) Upstream() any {
++	return c.CounterConn
++}
++
++type trackedPacketConn struct {
++	*bufio.CounterPacketConn
++	manager *TrafficManager
++	user    string
++	once    sync.Once
++}
++
++func (c *trackedPacketConn) Close() error {
++	c.once.Do(func() { c.manager.unregister(c.user, c) })
++	return c.CounterPacketConn.Close()
++}
++
++func (c *trackedPacketConn) Upstream() any {
++	return c.CounterPacketConn
++}
++
+ func (s *TrafficManager) UpdateUsers(users []string) {
+ 	s.userAccess.Lock()
+ 	defer s.userAccess.Unlock()
+@@ -123,7 +216,11 @@ func (s *TrafficManager) TrackConnection(conn net.Conn, metadata adapter.Inbound
+ 	readCounter = append(readCounter, upCounter)
+ 	writeCounter = append(writeCounter, downCounter)
+ 	tcpSessionCounter.Add(1)
+-	return bufio.NewInt64CounterConn(conn, readCounter, writeCounter)
++	tracked := &trackedConn{CounterConn: bufio.NewInt64CounterConn(conn, readCounter, writeCounter), manager: s, user: metadata.User}
++	if !s.register(metadata.User, tracked) {
++		tracked.CounterConn.Close()
++	}
++	return tracked
+ }
+ 
+ func (s *TrafficManager) TrackPacketConnection(conn N.PacketConn, metadata adapter.InboundContext) N.PacketConn {
+@@ -142,7 +239,11 @@ func (s *TrafficManager) TrackPacketConnection(conn N.PacketConn, metadata adapt
+ 	readPacketCounter = append(readPacketCounter, upPacketsCounter)
+ 	writePacketCounter = append(writePacketCounter, downPacketsCounter)
+ 	udpSessionCounter.Add(1)
+-	return bufio.NewInt64CounterPacketConn(conn, readCounter, readPacketCounter, writeCounter, writePacketCounter)
++	tracked := &trackedPacketConn{CounterPacketConn: bufio.NewInt64CounterPacketConn(conn, readCounter, readPacketCounter, writeCounter, writePacketCounter), manager: s, user: metadata.User}
++	if !s.register(metadata.User, tracked) {
++		tracked.CounterPacketConn.Close()
++	}
++	return tracked
+ }
+ 
+ func (s *TrafficManager) ReadUser(user *UserObject) {
+diff --git a/service/ssmapi/traffic_test.go b/service/ssmapi/traffic_test.go
+new file mode 100644
+index 000000000..c9b79bcf5
+--- /dev/null
++++ b/service/ssmapi/traffic_test.go
+@@ -0,0 +1,113 @@
++package ssmapi
++
++import (
++	"io"
++	"net"
++	"testing"
++	"time"
++
++	"github.com/sagernet/sing-box/adapter"
++	"github.com/sagernet/sing/common/bufio"
++
++	"github.com/stretchr/testify/require"
++)
++
++func TestTrafficManagerCloseUser(t *testing.T) {
++	t.Parallel()
++	s := NewTrafficManager()
++	s.SetPresent([]string{"a", "b"})
++	serverA, clientA := net.Pipe()
++	trackedA := s.TrackConnection(serverA, adapter.InboundContext{User: "a"})
++	serverA2, clientA2 := net.Pipe()
++	s.TrackConnection(serverA2, adapter.InboundContext{User: "a"})
++	udp, err := net.ListenPacket("udp", "127.0.0.1:0")
++	require.NoError(t, err)
++	trackedPacket := s.TrackPacketConnection(bufio.NewPacketConn(udp), adapter.InboundContext{User: "a"})
++	serverB, _ := net.Pipe()
++	trackedB := s.TrackConnection(serverB, adapter.InboundContext{User: "b"})
++
++	// closing a connection takes it out of the registry
++	trackedA.Close()
++	readClosed(t, clientA)
++	require.Len(t, s.live["a"], 2)
++
++	require.Equal(t, 2, s.CloseUser("a"))
++	readClosed(t, clientA2)
++	udp.SetReadDeadline(time.Now().Add(time.Second))
++	_, _, err = udp.ReadFrom(make([]byte, 1))
++	require.Error(t, err, "the UDP session is closed")
++	require.Empty(t, s.live["a"])
++	require.Len(t, s.live["b"], 1)
++	trackedPacket.Close()
++	trackedB.Close()
++	require.Empty(t, s.live)
++}
++
++func TestTrafficManagerRefusesRemovedUser(t *testing.T) {
++	t.Parallel()
++	s := NewTrafficManager()
++	s.SetPresent([]string{"a"})
++	server, client := net.Pipe()
++	tracked := s.TrackConnection(server, adapter.InboundContext{User: "gone"})
++	readClosed(t, client)
++	tracked.Close()
++	require.Empty(t, s.live)
++	// connections without a user name are not checked
++	server, client = net.Pipe()
++	tracked = s.TrackConnection(server, adapter.InboundContext{})
++	go tracked.Write([]byte("x"))
++	client.SetReadDeadline(time.Now().Add(2 * time.Second))
++	_, err := client.Read(make([]byte, 1))
++	require.NoError(t, err)
++	tracked.Close()
++}
++
++func TestTrackedConnCounts(t *testing.T) {
++	t.Parallel()
++	s := NewTrafficManager()
++	s.SetPresent([]string{"a"})
++	s.UpdateUsers([]string{"a"})
++	server, client := net.Pipe()
++	tracked := s.TrackConnection(server, adapter.InboundContext{User: "a"})
++	go func() {
++		client.Write(make([]byte, 100))
++		client.Read(make([]byte, 40))
++		client.Close()
++	}()
++	_, err := tracked.Read(make([]byte, 100))
++	require.NoError(t, err)
++	_, err = tracked.Write(make([]byte, 40))
++	require.NoError(t, err)
++	tracked.Close()
++	user := UserObject{UserName: "a"}
++	s.ReadUser(&user)
++	require.EqualValues(t, 100, user.UplinkBytes)
++	require.EqualValues(t, 40, user.DownlinkBytes)
++	require.EqualValues(t, 1, user.TCPSessions)
++}
++
++func readClosed(t *testing.T, conn net.Conn) {
++	t.Helper()
++	conn.SetReadDeadline(time.Now().Add(2 * time.Second))
++	_, err := conn.Read(make([]byte, 1))
++	require.ErrorIs(t, err, io.EOF)
++}
++
++func TestDeleteClosesConnections(t *testing.T) {
++	t.Parallel()
++	m, _, _ := newTestManager()
++	require.NoError(t, m.Add("a@r1", "k1", "ingress-r1"))
++	require.NoError(t, m.Add("b@r1", "k2", "ingress-r1"))
++	serverA, clientA := net.Pipe()
++	serverB, clientB := net.Pipe()
++	m.trafficManager.TrackConnection(serverA, adapter.InboundContext{User: "a@r1"})
++	trackedB := m.trafficManager.TrackConnection(serverB, adapter.InboundContext{User: "b@r1"})
++	require.NoError(t, m.Delete("a@r1"))
++	readClosed(t, clientA)
++	// b's connection is untouched
++	go trackedB.Write([]byte("x"))
++	clientB.SetReadDeadline(time.Now().Add(2 * time.Second))
++	_, err := clientB.Read(make([]byte, 1))
++	require.NoError(t, err)
++	trackedB.Close()
++}
+diff --git a/service/ssmapi/user.go b/service/ssmapi/user.go
+index 347fbf234..fd367e1c9 100644
+--- a/service/ssmapi/user.go
++++ b/service/ssmapi/user.go
+@@ -42,6 +42,7 @@ func (m *UserManager) postUpdate(updated bool, oldTags map[string]string) error
+ 		m.setRouteTags(oldTags)
+ 		return err
+ 	}
++	m.trafficManager.SetPresent(users)
+ 	if updated {
+ 		m.trafficManager.UpdateUsers(users)
+ 	}
+@@ -151,6 +152,8 @@ func (m *UserManager) Update(username string, password string, routeTag *string)
+ 	return err
+ }
+ 
++// Delete removes a user and closes its connections, multiplexed sessions
++// included; the router's connection tracking sees only their streams.
+ func (m *UserManager) Delete(username string) error {
+ 	m.access.Lock()
+ 	defer m.access.Unlock()
+@@ -160,6 +163,8 @@ func (m *UserManager) Delete(username string) error {
+ 	err := m.postUpdate(true, oldTags)
+ 	if err != nil {
+ 		m.routeTags = oldTags
++		return err
+ 	}
+-	return err
++	m.trafficManager.CloseUser(username)
++	return nil
+ }

@@ -1,0 +1,471 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "packet-boats[bot]"
+ <346322443+packet-boats[bot]@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 17:50:00 +0000
+Subject: [PATCH] shadowsocks: serve single-key 2022 clients from a managed
+ inbound
+
+Clients that know one key, with no identity header, cannot use a
+multi-user Shadowsocks 2022 inbound. "single_key": true on a managed
+2022 inbound serves them: the single-user form of the protocol, with
+its one user from the SSM API and that user's uPSK as the key. A
+second user is refused, and with no user every client is. A new key
+starts a new service, so the old key stops at once; the same user with
+the same key keeps its service, replay filter and UDP sessions. A
+connection whose user was removed or changed during its handshake is
+refused.
+
+Co-Authored-By: Claude <noreply@anthropic.com>
+---
+ option/shadowsocks.go                         |   1 +
+ protocol/shadowsocks/inbound.go               |   6 +
+ .../shadowsocks/inbound_single_managed.go     | 215 ++++++++++++++++++
+ .../inbound_single_managed_test.go            | 188 +++++++++++++++
+ 4 files changed, 410 insertions(+)
+ create mode 100644 protocol/shadowsocks/inbound_single_managed.go
+ create mode 100644 protocol/shadowsocks/inbound_single_managed_test.go
+
+diff --git a/option/shadowsocks.go b/option/shadowsocks.go
+index 2fbaebf9c..f475bec3f 100644
+--- a/option/shadowsocks.go
++++ b/option/shadowsocks.go
+@@ -9,6 +9,7 @@ type ShadowsocksInboundOptions struct {
+ 	Destinations []ShadowsocksDestination `json:"destinations,omitempty"`
+ 	Multiplex    *InboundMultiplexOptions `json:"multiplex,omitempty"`
+ 	Managed      bool                     `json:"managed,omitempty"`
++	SingleKey    bool                     `json:"single_key,omitempty"`
+ }
+ 
+ type ShadowsocksUser struct {
+diff --git a/protocol/shadowsocks/inbound.go b/protocol/shadowsocks/inbound.go
+index df23bb16a..4d067d30b 100644
+--- a/protocol/shadowsocks/inbound.go
++++ b/protocol/shadowsocks/inbound.go
+@@ -35,6 +35,12 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
+ 	} else if options.Managed && (len(options.Users) > 0 || len(options.Destinations) > 0) {
+ 		return nil, E.New("users and destinations options are not supported in managed servers")
+ 	}
++	if options.SingleKey {
++		if !options.Managed {
++			return nil, E.New("single_key is only for managed servers")
++		}
++		return newManagedSingleInbound(ctx, router, logger, tag, options)
++	}
+ 	if len(options.Users) > 0 || options.Managed {
+ 		return newMultiInbound(ctx, router, logger, tag, options)
+ 	} else if len(options.Destinations) > 0 {
+diff --git a/protocol/shadowsocks/inbound_single_managed.go b/protocol/shadowsocks/inbound_single_managed.go
+new file mode 100644
+index 000000000..0849c80f5
+--- /dev/null
++++ b/protocol/shadowsocks/inbound_single_managed.go
+@@ -0,0 +1,215 @@
++package shadowsocks
++
++import (
++	"context"
++	"net"
++	"os"
++	"sync"
++	"sync/atomic"
++	"time"
++
++	"github.com/sagernet/sing-box/adapter"
++	"github.com/sagernet/sing-box/adapter/inbound"
++	"github.com/sagernet/sing-box/common/listener"
++	"github.com/sagernet/sing-box/common/mux"
++	"github.com/sagernet/sing-box/common/uot"
++	C "github.com/sagernet/sing-box/constant"
++	"github.com/sagernet/sing-box/log"
++	"github.com/sagernet/sing-box/option"
++	"github.com/sagernet/sing-shadowsocks"
++	"github.com/sagernet/sing-shadowsocks/shadowaead_2022"
++	"github.com/sagernet/sing/common"
++	"github.com/sagernet/sing/common/buf"
++	E "github.com/sagernet/sing/common/exceptions"
++	"github.com/sagernet/sing/common/logger"
++	M "github.com/sagernet/sing/common/metadata"
++	N "github.com/sagernet/sing/common/network"
++	"github.com/sagernet/sing/common/ntp"
++)
++
++var (
++	_ adapter.TCPInjectableInbound = (*ManagedSingleInbound)(nil)
++	_ adapter.ManagedSSMServer     = (*ManagedSingleInbound)(nil)
++)
++
++// ManagedSingleInbound is a managed Shadowsocks 2022 inbound for clients
++// that know a single key: the single-user form of the protocol, with no
++// identity header. It has at most one user, whose credential (the SSM uPSK)
++// is the key. With no user it refuses every client.
++type ManagedSingleInbound struct {
++	inbound.Adapter
++	ctx        context.Context
++	router     adapter.ConnectionRouterEx
++	logger     logger.ContextLogger
++	listener   *listener.Listener
++	method     string
++	udpTimeout int64
++	timeFunc   func() time.Time
++	tracker    adapter.SSMTracker
++	access     sync.Mutex
++	current    atomic.Pointer[singleKeyUser]
++	last       *singleKeyUser
++}
++
++// singleKeyUser is the inbound's user and the service that holds its key.
++type singleKeyUser struct {
++	inbound *ManagedSingleInbound
++	name    string
++	key     string
++	service shadowsocks.Service
++}
++
++func newManagedSingleInbound(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.ShadowsocksInboundOptions) (*ManagedSingleInbound, error) {
++	if !common.Contains(shadowaead_2022.List, options.Method) {
++		return nil, E.New("single_key needs a 2022 method, not ", options.Method)
++	}
++	if options.Password != "" {
++		return nil, E.New("single_key takes its key from the SSM API, not password")
++	}
++	inbound := &ManagedSingleInbound{
++		Adapter:  inbound.NewAdapter(C.TypeShadowsocks, tag),
++		ctx:      ctx,
++		router:   uot.NewRouter(router, logger),
++		logger:   logger,
++		method:   options.Method,
++		timeFunc: ntp.TimeFuncFromContext(ctx),
++	}
++	var err error
++	inbound.router, err = mux.NewRouterWithOptions(inbound.router, logger, common.PtrValueOrDefault(options.Multiplex))
++	if err != nil {
++		return nil, err
++	}
++	if options.UDPTimeout != 0 {
++		inbound.udpTimeout = int64(time.Duration(options.UDPTimeout).Seconds())
++	} else {
++		inbound.udpTimeout = int64(C.UDPTimeout.Seconds())
++	}
++	inbound.listener = listener.New(listener.Options{
++		Context:                  ctx,
++		Logger:                   logger,
++		Network:                  options.Network.Build(),
++		Listen:                   options.ListenOptions,
++		ConnectionHandler:        inbound,
++		PacketHandler:            inbound,
++		ThreadUnsafePacketWriter: true,
++	})
++	return inbound, nil
++}
++
++func (h *ManagedSingleInbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
++	if stage != adapter.StartStateStart {
++		return nil
++	}
++	err := h.listener.Start()
++	if err != nil {
++		return err
++	}
++	scope.Add(h.listener.Close)
++	return nil
++}
++
++func (h *ManagedSingleInbound) SetTracker(tracker adapter.SSMTracker) {
++	h.tracker = tracker
++}
++
++// UpdateUsers takes no user or one. The same user with the same key keeps
++// its service, and with it the replay filter and the UDP sessions; any
++// other change starts a new one, so connections and packets under an old
++// key are refused.
++func (h *ManagedSingleInbound) UpdateUsers(users []string, uPSKs []string) error {
++	h.access.Lock()
++	defer h.access.Unlock()
++	switch len(users) {
++	case 0:
++		h.current.Store(nil)
++		return nil
++	case 1:
++	default:
++		return E.New("a single_key inbound takes one user, not ", len(users))
++	}
++	if h.last != nil && h.last.name == users[0] && h.last.key == uPSKs[0] {
++		h.current.Store(h.last)
++		return nil
++	}
++	user := &singleKeyUser{inbound: h, name: users[0], key: uPSKs[0]}
++	service, err := shadowaead_2022.NewServiceWithPassword(h.method, uPSKs[0], h.udpTimeout,
++		adapter.NewLegacyUpstreamHandler(adapter.InboundContext{}, user.newConnection, user.newPacketConnection, h), h.timeFunc)
++	if err != nil {
++		return E.Cause(err, "invalid key for user ", users[0])
++	}
++	user.service = service
++	h.current.Store(user)
++	h.last = user
++	return nil
++}
++
++//nolint:staticcheck
++func (h *ManagedSingleInbound) NewConnection(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
++	user := h.current.Load()
++	if user == nil {
++		N.CloseOnHandshakeFailure(conn, onClose, os.ErrPermission)
++		h.logger.DebugContext(ctx, "refused connection from ", metadata.Source, ": no user")
++		return
++	}
++	err := user.service.NewConnection(adapter.WithContext(ctx, &metadata), conn, adapter.UpstreamMetadata(metadata))
++	N.CloseOnHandshakeFailure(conn, onClose, err)
++	if err != nil {
++		if E.IsClosedOrCanceled(err) {
++			h.logger.DebugContext(ctx, "connection closed: ", err)
++		} else {
++			h.logger.ErrorContext(ctx, E.Cause(err, "process connection from ", metadata.Source))
++		}
++	}
++}
++
++//nolint:staticcheck
++func (h *ManagedSingleInbound) NewPacket(buffer *buf.Buffer, source M.Socksaddr) {
++	user := h.current.Load()
++	if user == nil {
++		buffer.Release()
++		return
++	}
++	err := user.service.NewPacket(h.ctx, &stubPacketConn{h.listener.PacketWriter()}, buffer, M.Metadata{Source: source})
++	if err != nil {
++		h.logger.Error(E.Cause(err, "process packet from ", source))
++	}
++}
++
++// newConnection routes a connection that passed the handshake, unless its
++// user was removed or changed meanwhile.
++func (u *singleKeyUser) newConnection(ctx context.Context, conn net.Conn, metadata adapter.InboundContext) error {
++	h := u.inbound
++	if h.current.Load() != u {
++		return os.ErrPermission
++	}
++	metadata.User = u.name
++	h.logger.InfoContext(ctx, "[", u.name, "] inbound connection to ", metadata.Destination)
++	metadata.Inbound = h.Tag()
++	metadata.InboundType = h.Type()
++	if h.tracker != nil {
++		conn = h.tracker.TrackConnection(conn, metadata)
++	}
++	return h.router.RouteConnection(ctx, conn, metadata)
++}
++
++func (u *singleKeyUser) newPacketConnection(ctx context.Context, conn N.PacketConn, metadata adapter.InboundContext) error {
++	h := u.inbound
++	if h.current.Load() != u {
++		return os.ErrPermission
++	}
++	metadata.User = u.name
++	ctx = log.ContextWithNewID(ctx)
++	h.logger.InfoContext(ctx, "[", u.name, "] inbound packet connection from ", metadata.Source)
++	h.logger.InfoContext(ctx, "[", u.name, "] inbound packet connection to ", metadata.Destination)
++	metadata.Inbound = h.Tag()
++	metadata.InboundType = h.Type()
++	if h.tracker != nil {
++		conn = h.tracker.TrackPacketConnection(conn, metadata)
++	}
++	return h.router.RoutePacketConnection(ctx, conn, metadata)
++}
++
++//nolint:staticcheck
++func (h *ManagedSingleInbound) NewError(ctx context.Context, err error) {
++	NewError(h.logger, ctx, err)
++}
+diff --git a/protocol/shadowsocks/inbound_single_managed_test.go b/protocol/shadowsocks/inbound_single_managed_test.go
+new file mode 100644
+index 000000000..9b2fb3df5
+--- /dev/null
++++ b/protocol/shadowsocks/inbound_single_managed_test.go
+@@ -0,0 +1,188 @@
++package shadowsocks
++
++import (
++	"context"
++	"crypto/rand"
++	"encoding/base64"
++	"io"
++	"net"
++	"sync"
++	"testing"
++	"time"
++
++	"github.com/sagernet/sing-box/adapter"
++	C "github.com/sagernet/sing-box/constant"
++	"github.com/sagernet/sing-box/log"
++	"github.com/sagernet/sing-box/option"
++	"github.com/sagernet/sing-shadowsocks/shadowaead_2022"
++	M "github.com/sagernet/sing/common/metadata"
++	N "github.com/sagernet/sing/common/network"
++
++	"github.com/stretchr/testify/require"
++)
++
++const testMethod = "2022-blake3-aes-128-gcm"
++
++func testKey() string {
++	b := make([]byte, 16)
++	rand.Read(b)
++	return base64.StdEncoding.EncodeToString(b)
++}
++
++type routed struct {
++	metadata adapter.InboundContext
++	payload  []byte
++}
++
++type fakeRouter struct {
++	routed chan routed
++}
++
++func (r *fakeRouter) RouteConnection(ctx context.Context, conn net.Conn, metadata adapter.InboundContext) error {
++	payload := make([]byte, 5)
++	_, err := io.ReadFull(conn, payload)
++	r.routed <- routed{metadata, payload}
++	conn.Close()
++	return err
++}
++
++func (r *fakeRouter) RoutePacketConnection(ctx context.Context, conn N.PacketConn, metadata adapter.InboundContext) error {
++	r.routed <- routed{metadata: metadata}
++	return nil
++}
++
++func (r *fakeRouter) RouteConnectionEx(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
++	r.RouteConnection(ctx, conn, metadata)
++}
++
++func (r *fakeRouter) RoutePacketConnectionEx(ctx context.Context, conn N.PacketConn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
++	r.RoutePacketConnection(ctx, conn, metadata)
++}
++
++type fakeTracker struct {
++	access sync.Mutex
++	users  []string
++}
++
++func (t *fakeTracker) TrackConnection(conn net.Conn, metadata adapter.InboundContext) net.Conn {
++	t.access.Lock()
++	t.users = append(t.users, metadata.User)
++	t.access.Unlock()
++	return conn
++}
++
++func (t *fakeTracker) TrackPacketConnection(conn N.PacketConn, metadata adapter.InboundContext) N.PacketConn {
++	return conn
++}
++
++func newSingleKey(t *testing.T) (*ManagedSingleInbound, *fakeRouter, *fakeTracker) {
++	t.Helper()
++	in, err := NewInbound(context.Background(), nil, log.NewNOPFactory().Logger(), "ingress-r5", option.ShadowsocksInboundOptions{
++		Method: testMethod, Managed: true, SingleKey: true,
++	})
++	require.NoError(t, err)
++	single := in.(*ManagedSingleInbound)
++	router := &fakeRouter{routed: make(chan routed, 4)}
++	single.router = router
++	tracker := &fakeTracker{}
++	single.SetTracker(tracker)
++	return single, router, tracker
++}
++
++// dial sends one request with key through the inbound and reports what the
++// router got, or nil when the inbound refused it.
++func dial(t *testing.T, in *ManagedSingleInbound, router *fakeRouter, key string) *routed {
++	t.Helper()
++	method, err := shadowaead_2022.NewWithPassword(testMethod, key, time.Now)
++	require.NoError(t, err)
++	serverSide, clientSide := net.Pipe()
++	closed := make(chan error, 1)
++	go in.NewConnection(context.Background(), serverSide, adapter.InboundContext{Source: M.ParseSocksaddr("127.0.0.1:40000")}, func(err error) {
++		closed <- err
++	})
++	client := method.DialEarlyConn(clientSide, M.ParseSocksaddr("example.com:443"))
++	go func() {
++		client.Write([]byte("hello"))
++		io.Copy(io.Discard, client)
++	}()
++	// close the pipe, not the client: the client's Close is not safe
++	// against its own Write in the goroutine above
++	defer clientSide.Close()
++	select {
++	case r := <-router.routed:
++		return &r
++	case <-closed:
++		return nil
++	case <-time.After(3 * time.Second):
++		clientSide.Close()
++		return nil
++	}
++}
++
++func TestSingleKeyOptions(t *testing.T) {
++	t.Parallel()
++	logger := log.NewNOPFactory().Logger()
++	_, err := NewInbound(context.Background(), nil, logger, "x", option.ShadowsocksInboundOptions{Method: testMethod, SingleKey: true})
++	require.Error(t, err, "single_key needs managed")
++	_, err = NewInbound(context.Background(), nil, logger, "x", option.ShadowsocksInboundOptions{Method: testMethod, Managed: true, SingleKey: true, Password: testKey()})
++	require.Error(t, err, "the key comes from SSM")
++	_, err = NewInbound(context.Background(), nil, logger, "x", option.ShadowsocksInboundOptions{Method: "aes-128-gcm", Managed: true, SingleKey: true})
++	require.Error(t, err, "only 2022 methods")
++	in, err := NewInbound(context.Background(), nil, logger, "x", option.ShadowsocksInboundOptions{Method: testMethod, Managed: true, SingleKey: true})
++	require.NoError(t, err)
++	require.Equal(t, C.TypeShadowsocks, in.Type())
++	_, managed := in.(adapter.ManagedSSMServer)
++	require.True(t, managed)
++}
++
++func TestSingleKeyUsers(t *testing.T) {
++	t.Parallel()
++	in, router, tracker := newSingleKey(t)
++	key := testKey()
++	require.Nil(t, dial(t, in, router, key), "no user: refused")
++
++	require.NoError(t, in.UpdateUsers([]string{"d@r5"}, []string{key}))
++	r := dial(t, in, router, key)
++	require.NotNil(t, r)
++	require.Equal(t, "d@r5", r.metadata.User)
++	require.Equal(t, "ingress-r5", r.metadata.Inbound)
++	require.Equal(t, "example.com:443", r.metadata.Destination.String())
++	require.Equal(t, "hello", string(r.payload))
++	require.Equal(t, []string{"d@r5"}, tracker.users)
++	require.Nil(t, dial(t, in, router, testKey()), "another key: refused")
++
++	// two users, a bad key and a short key are refused and change nothing
++	require.Error(t, in.UpdateUsers([]string{"d@r5", "e@r5"}, []string{key, testKey()}))
++	require.Error(t, in.UpdateUsers([]string{"d@r5"}, []string{"not base64!"}))
++	require.Error(t, in.UpdateUsers([]string{"d@r5"}, []string{base64.StdEncoding.EncodeToString(make([]byte, 8))}))
++	require.NotNil(t, dial(t, in, router, key))
++
++	// the same user and key keep their service; a new key gets a new one
++	first := in.current.Load()
++	require.NoError(t, in.UpdateUsers(nil, nil))
++	require.Nil(t, dial(t, in, router, key), "removed: refused")
++	require.NoError(t, in.UpdateUsers([]string{"d@r5"}, []string{key}))
++	require.Same(t, first, in.current.Load())
++	newKey := testKey()
++	require.NoError(t, in.UpdateUsers([]string{"d@r5"}, []string{newKey}))
++	require.NotSame(t, first, in.current.Load())
++	require.Nil(t, dial(t, in, router, key), "old key: refused")
++	require.NotNil(t, dial(t, in, router, newKey))
++}
++
++func TestSingleKeyRemovedDuringHandshake(t *testing.T) {
++	t.Parallel()
++	in, router, _ := newSingleKey(t)
++	key := testKey()
++	require.NoError(t, in.UpdateUsers([]string{"d@r5"}, []string{key}))
++	user := in.current.Load()
++	require.NoError(t, in.UpdateUsers(nil, nil))
++	// a handshake that the old service completes after the removal is refused
++	err := user.newConnection(context.Background(), nil, adapter.InboundContext{})
++	require.Error(t, err)
++	select {
++	case <-router.routed:
++		t.Fatal("routed a connection of a removed user")
++	default:
++	}
++}

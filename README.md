@@ -16,7 +16,7 @@ problems privately, not in an issue.
 
 | Repository | Change |
 | --- | --- |
-| sing-box | VLESS, Hysteria2, TUIC, VMess, Trojan, Hysteria, AnyTLS, Snell, SOCKS, HTTP, mixed and Naive inbounds take user updates from the SSM API while they run. An inbound bound to the SSM API with no users refuses every client. The SSM API rolls back a change the inbound refuses, and refuses empty credentials. The program calls itself chantey, and `chantey version` names the sing-box release it is built from. |
+| sing-box | VLESS, Hysteria2, TUIC, VMess, Trojan, Hysteria, AnyTLS, Snell, SOCKS, HTTP, mixed and Naive inbounds take user updates from the SSM API while they run. An inbound bound to the SSM API with no users refuses every client. The SSM API rolls back a change the inbound refuses, and refuses empty credentials. A user can carry a route tag, so several routes share one listener and the login picks the route. A managed Shadowsocks 2022 inbound can serve single-key clients. Deleting a user closes its connections, multiplexed sessions included. The program calls itself chantey, and `chantey version` names the sing-box release it is built from. |
 | sing-quic | Hysteria2, TUIC and Hysteria update users while they run and close a removed user's sessions. |
 | sing-vmess | VMess updates users while it runs. VLESS Vision guards its TLS filter state with a lock, which fixes a data race in the upstream module. |
 | sing-snell | Snell v5 and v6 update users while they run, also to an empty list. |
@@ -35,6 +35,33 @@ reads its own way:
 SOCKS, HTTP, mixed and Naive take the SSM user name as the username.
 Re-adding a user starts its counters from zero, and a restart clears users
 and counters, so the Agent adds its users again after every start.
+Deleting a user closes every connection the inbound tracked for it: TCP
+connections, UDP sessions and multiplexed sessions, whose streams
+`CloseConnection` can reach but whose session it cannot.
+
+### Route tags
+
+A user added or changed through the SSM API can carry `"routeTag"`. Once
+it has authenticated, its connections are routed, and reported by the API
+Service, as if they came in on an inbound of that tag, so each route's
+rules match its own tag and several routes share one listener:
+
+```sh
+curl -X POST http://127.0.0.1:9000/vless/server/v1/users \
+  -d '{"username":"device1@route-a","uPSK":"<uuid>","routeTag":"ingress-route-a"}'
+```
+
+A user without a tag keeps the inbound's own tag. A PUT without
+`routeTag` keeps the tag, and `"routeTag": ""` removes it. Route rules
+may name tags that no inbound has.
+
+### Single-key Shadowsocks 2022
+
+A managed Shadowsocks 2022 inbound with `"single_key": true` and no
+`password` serves clients that know a single key, with no identity
+header. It takes one SSM user, whose uPSK is the key (Base64, the
+method's key length); a second user is refused, and with no user every
+client is. A new key stops the old one at once.
 
 ## Build
 
