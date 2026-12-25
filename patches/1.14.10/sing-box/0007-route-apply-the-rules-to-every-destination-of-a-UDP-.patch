@@ -1,0 +1,476 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "packet-boats[bot]"
+ <346322443+packet-boats[bot]@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 11:29:24 +0000
+Subject: [PATCH] route: apply the rules to every destination of a UDP session
+
+The router matched a UDP session once, for its first packet, and then
+sent every later packet of the session on, whatever its destination. A
+client whose first packet went to an allowed address could go on to
+reach addresses and ports that the rules reject, private ones among
+them. A name after the first packet was never resolved: a direct
+outbound dropped the packets, and a SOCKS5 server got the name.
+
+The first packet to each further destination is now matched as if it
+opened a session of its own. Packets are dropped when the rules reject
+or hijack them or name another outbound than the session's, and a name
+the rules resolve goes to its address, with the answers coming from the
+name. Sessions with udp_connect or a fake IP are as before.
+
+Co-Authored-By: Claude <noreply@anthropic.com>
+---
+ route/packet_destination.go      | 200 +++++++++++++++++++++++++++++
+ route/packet_destination_test.go | 214 +++++++++++++++++++++++++++++++
+ route/route.go                   |   4 +
+ 3 files changed, 418 insertions(+)
+ create mode 100644 route/packet_destination.go
+ create mode 100644 route/packet_destination_test.go
+
+diff --git a/route/packet_destination.go b/route/packet_destination.go
+new file mode 100644
+index 000000000..5ec95102a
+--- /dev/null
++++ b/route/packet_destination.go
+@@ -0,0 +1,200 @@
++package route
++
++import (
++	"context"
++	"sync"
++	"sync/atomic"
++	"time"
++
++	"github.com/sagernet/sing-box/adapter"
++	R "github.com/sagernet/sing-box/route/rule"
++	"github.com/sagernet/sing/common/buf"
++	"github.com/sagernet/sing/common/bufio"
++	M "github.com/sagernet/sing/common/metadata"
++	N "github.com/sagernet/sing/common/network"
++)
++
++const (
++	// maxPacketDestinations bounds what a session remembers. A session that
++	// reaches more destinations has some of them matched again.
++	maxPacketDestinations = 1024
++	// packetResolveRetry is how long packets to a name that did not resolve
++	// are dropped before it is looked up again.
++	packetResolveRetry = 5 * time.Second
++)
++
++// destinationPacketConn applies the route rules to every destination of a
++// UDP session. The router matches a session once, for its first packet, but
++// one session can carry packets to any number of destinations. The first
++// packet to each further destination is matched as if it opened a session
++// of its own: packets that the rules reject, hijack or send to another
++// outbound are dropped, and a name that they resolve is replaced by its
++// address, in the packets sent, and put back in the answers.
++type destinationPacketConn struct {
++	N.PacketConn
++	ctx      context.Context
++	router   *Router
++	metadata adapter.InboundContext // what further destinations are matched with
++	outbound adapter.Outbound
++	unmap    bool
++
++	// Used by the reader only.
++	verdicts map[M.Socksaddr]packetVerdict
++
++	mapped  atomic.Bool
++	access  sync.RWMutex
++	origins map[M.Socksaddr]M.Socksaddr // by the address packets went to
++}
++
++type packetVerdict struct {
++	destination M.Socksaddr // invalid: drop
++	retry       time.Time   // when set, match again after it
++}
++
++// newDestinationPacketConn returns conn with the rules applied to every
++// destination. received is the session's metadata before the router matched
++// it, matched after, and outbound the one it was routed to.
++func newDestinationPacketConn(ctx context.Context, router *Router, conn N.PacketConn, received adapter.InboundContext, matched adapter.InboundContext, outbound adapter.Outbound) N.PacketConn {
++	first := received.Destination
++	received.Domain = ""
++	received.Protocol = matched.Protocol
++	received.Client = matched.Client
++	received.ProcessInfo = matched.ProcessInfo
++	received.SourceMACAddress = matched.SourceMACAddress
++	received.SourceHostname = matched.SourceHostname
++	return &destinationPacketConn{
++		PacketConn: conn,
++		ctx:        ctx,
++		router:     router,
++		metadata:   received,
++		outbound:   outbound,
++		unmap:      !matched.UDPDisableDomainUnmapping,
++		// The connection manager translates the first destination.
++		verdicts: map[M.Socksaddr]packetVerdict{first: {destination: first}},
++	}
++}
++
++// translate returns where packets to destination go, or false when they are
++// to be dropped.
++func (c *destinationPacketConn) translate(destination M.Socksaddr) (M.Socksaddr, bool) {
++	verdict, loaded := c.verdicts[destination]
++	if !loaded || !verdict.retry.IsZero() && time.Now().After(verdict.retry) {
++		verdict = c.match(destination)
++		if len(c.verdicts) >= maxPacketDestinations {
++			first := c.verdicts[c.metadata.Destination]
++			clear(c.verdicts)
++			c.verdicts[c.metadata.Destination] = first
++		}
++		c.verdicts[destination] = verdict
++	}
++	return verdict.destination, verdict.destination.IsValid()
++}
++
++func (c *destinationPacketConn) match(destination M.Socksaddr) packetVerdict {
++	metadata := c.metadata
++	metadata.Destination = destination.Unwrap()
++	metadata.IPVersion = 0
++	// No connection is passed: what rules sniff is known from the first
++	// packets of the session.
++	selectedRule, _, _, _, err := c.router.matchRule(c.ctx, &metadata, nil, nil)
++	if err != nil {
++		c.router.logger.DebugContext(c.ctx, "drop packets to ", destination, ": ", err)
++		return packetVerdict{retry: time.Now().Add(packetResolveRetry)}
++	}
++	selectedOutbound := c.router.outbound.Default()
++	if selectedRule != nil {
++		var tag string
++		switch action := selectedRule.Action().(type) {
++		case *R.RuleActionRoute:
++			tag = action.Outbound
++		case *R.RuleActionBypass:
++			tag = action.Outbound
++		default:
++			c.router.logger.DebugContext(c.ctx, "drop packets to ", destination, ": ", selectedRule.Action())
++			return packetVerdict{}
++		}
++		selectedOutbound, _ = c.router.outbound.Outbound(tag)
++	}
++	if selectedOutbound != c.outbound {
++		c.router.logger.DebugContext(c.ctx, "drop packets to ", destination, ": not routed to outbound/", c.outbound.Type(), "[", c.outbound.Tag(), "] as the session is")
++		return packetVerdict{}
++	}
++	target, unmap := metadata.Destination, true
++	if len(metadata.DestinationAddresses) > 0 {
++		target = M.SocksaddrFrom(metadata.DestinationAddresses[0], target.Port)
++		unmap = c.unmap
++	}
++	if target != destination && unmap {
++		c.access.Lock()
++		if c.origins == nil || len(c.origins) >= maxPacketDestinations {
++			c.origins = make(map[M.Socksaddr]M.Socksaddr)
++		}
++		c.origins[target] = destination
++		c.access.Unlock()
++		c.mapped.Store(true)
++	}
++	return packetVerdict{destination: target}
++}
++
++// origin returns the destination the client knows a packet's source as.
++func (c *destinationPacketConn) origin(source M.Socksaddr) M.Socksaddr {
++	if !c.mapped.Load() {
++		return source
++	}
++	c.access.RLock()
++	defer c.access.RUnlock()
++	if origin, loaded := c.origins[source]; loaded {
++		return origin
++	}
++	return source
++}
++
++func (c *destinationPacketConn) ReadPacket(buffer *buf.Buffer) (M.Socksaddr, error) {
++	start := buffer.Start()
++	for {
++		destination, err := c.PacketConn.ReadPacket(buffer)
++		if err != nil {
++			return destination, err
++		}
++		target, allowed := c.translate(destination)
++		if allowed {
++			return target, nil
++		}
++		buffer.Resize(start, 0)
++	}
++}
++
++func (c *destinationPacketConn) WritePacket(buffer *buf.Buffer, source M.Socksaddr) error {
++	return c.PacketConn.WritePacket(buffer, c.origin(source))
++}
++
++func (c *destinationPacketConn) CreateReadWaiter() (N.PacketReadWaiter, bool) {
++	waiter, created := bufio.CreatePacketReadWaiter(c.PacketConn)
++	if !created {
++		return nil, false
++	}
++	return &destinationPacketReadWaiter{c, waiter}, true
++}
++
++func (c *destinationPacketConn) Upstream() any {
++	return c.PacketConn
++}
++
++type destinationPacketReadWaiter struct {
++	conn *destinationPacketConn
++	N.PacketReadWaiter
++}
++
++func (w *destinationPacketReadWaiter) WaitReadPacket() (*buf.Buffer, M.Socksaddr, error) {
++	for {
++		buffer, destination, err := w.PacketReadWaiter.WaitReadPacket()
++		if err != nil {
++			return buffer, destination, err
++		}
++		target, allowed := w.conn.translate(destination)
++		if allowed {
++			return buffer, target, nil
++		}
++		buffer.Release()
++	}
++}
+diff --git a/route/packet_destination_test.go b/route/packet_destination_test.go
+new file mode 100644
+index 000000000..58d207a11
+--- /dev/null
++++ b/route/packet_destination_test.go
+@@ -0,0 +1,214 @@
++package route_test
++
++import (
++	"context"
++	"encoding/binary"
++	"fmt"
++	"net"
++	"net/netip"
++	"testing"
++	"time"
++
++	box "github.com/sagernet/sing-box"
++	"github.com/sagernet/sing-box/include"
++	"github.com/sagernet/sing-box/option"
++	"github.com/sagernet/sing/common/json"
++	M "github.com/sagernet/sing/common/metadata"
++
++	"github.com/stretchr/testify/require"
++)
++
++// whoAmI answers each packet with name, and returns its port.
++func whoAmI(t *testing.T, address string, name string) uint16 {
++	t.Helper()
++	conn, err := net.ListenPacket("udp4", address+":0")
++	require.NoError(t, err)
++	t.Cleanup(func() { conn.Close() })
++	go func() {
++		buffer := make([]byte, 1500)
++		for {
++			_, from, err := conn.ReadFrom(buffer)
++			if err != nil {
++				return
++			}
++			conn.WriteTo([]byte(name), from)
++		}
++	}()
++	return M.SocksaddrFromNet(conn.LocalAddr()).Port
++}
++
++// session is a client's UDP session: one SOCKS5 association.
++type session struct {
++	t       *testing.T
++	control net.Conn
++	udp     net.Conn
++}
++
++func newSession(t *testing.T, port uint16) *session {
++	t.Helper()
++	control, err := net.Dial("tcp4", fmt.Sprintf("127.0.0.1:%d", port))
++	require.NoError(t, err)
++	t.Cleanup(func() { control.Close() })
++	control.SetDeadline(time.Now().Add(5 * time.Second))
++	control.Write([]byte{5, 1, 0})
++	_, err = control.Read(make([]byte, 2))
++	require.NoError(t, err)
++	control.Write([]byte{5, 3, 0, 1, 0, 0, 0, 0, 0, 0})
++	reply := make([]byte, 10)
++	_, err = control.Read(reply)
++	require.NoError(t, err)
++	require.Zero(t, reply[1])
++	udp, err := net.Dial("udp4", fmt.Sprintf("127.0.0.1:%d", binary.BigEndian.Uint16(reply[8:])))
++	require.NoError(t, err)
++	t.Cleanup(func() { udp.Close() })
++	return &session{t, control, udp}
++}
++
++// ask sends a packet to destination and returns the answer and the source
++// it came from, or nothing when none came.
++func (s *session) ask(destination M.Socksaddr) (answer string, source M.Socksaddr) {
++	s.t.Helper()
++	packet := []byte{0, 0, 0}
++	if destination.IsFqdn() {
++		packet = append(append(packet, 3, byte(len(destination.Fqdn))), destination.Fqdn...)
++	} else if destination.Addr.Is4() {
++		packet = append(append(packet, 1), destination.Addr.AsSlice()...)
++	} else {
++		packet = append(append(packet, 4), destination.Addr.AsSlice()...)
++	}
++	_, err := s.udp.Write(append(binary.BigEndian.AppendUint16(packet, destination.Port), "who are you"...))
++	require.NoError(s.t, err)
++	s.udp.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
++	buffer := make([]byte, 1500)
++	n, err := s.udp.Read(buffer)
++	if err != nil {
++		return "", M.Socksaddr{}
++	}
++	body := buffer[4:n]
++	switch buffer[3] {
++	case 1:
++		source.Addr = netip.AddrFrom4([4]byte(body[:4]))
++		body = body[4:]
++	case 3:
++		source.Fqdn = string(body[1 : 1+body[0]])
++		body = body[1+body[0]:]
++	}
++	source.Port = binary.BigEndian.Uint16(body)
++	return string(body[2:]), source
++}
++
++// TestPacketDestinationRules checks that the route rules hold for every
++// destination of a UDP session, not only for the one of its first packet.
++func TestPacketDestinationRules(t *testing.T) {
++	for _, connect := range []bool{false, true} {
++		t.Run(fmt.Sprintf("udp_connect=%t", connect), func(t *testing.T) {
++			testPacketDestinationRules(t, connect)
++		})
++	}
++}
++
++func testPacketDestinationRules(t *testing.T, connect bool) {
++	listener, err := net.Listen("tcp4", "127.0.0.1:0")
++	require.NoError(t, err)
++	port := M.SocksaddrFromNet(listener.Addr()).Port
++	listener.Close()
++	ctx := include.Context(context.Background())
++	options, err := json.UnmarshalExtendedContext[option.Options](ctx, []byte(fmt.Sprintf(`{
++		"log": {"disabled": true},
++		"dns": {"servers": [{"type": "hosts", "tag": "hosts", "predefined": {
++			"open.test": ["::1", "127.0.0.2"], "private.test": "127.0.0.9", "v6.test": "::1"}}]},
++		"inbounds": [{"type": "socks", "tag": "in", "listen": "127.0.0.1", "listen_port": %d}],
++		"outbounds": [{"type": "direct", "tag": "direct"}, {"type": "direct", "tag": "other"}],
++		"route": {"default_domain_resolver": "hosts", "rules": [
++			{"inbound": "in", "action": "resolve", "strategy": "ipv4_only"},
++			{"inbound": "in", "ip_cidr": ["127.0.0.9/32", "::/0"], "action": "reject"},
++			{"inbound": "in", "ip_cidr": "127.0.0.5/32", "action": "route", "outbound": "other"},
++			{"inbound": "in", "action": "route", "outbound": "direct", "udp_connect": %t}]}}`, port, connect)))
++	require.NoError(t, err)
++	instance, err := box.New(box.Options{Context: ctx, Options: options})
++	require.NoError(t, err)
++	require.NoError(t, instance.Start())
++	t.Cleanup(func() { instance.Close() })
++
++	at := func(address string, port uint16) M.Socksaddr { return M.ParseSocksaddrHostPort(address, port) }
++	first := at("127.0.0.1", whoAmI(t, "127.0.0.1", "first"))
++	second := at("127.0.0.2", whoAmI(t, "127.0.0.2", "second"))
++	refused := at("127.0.0.9", whoAmI(t, "127.0.0.9", "refused"))
++	elsewhere := at("127.0.0.5", whoAmI(t, "127.0.0.5", "elsewhere"))
++	name := at("open.test", second.Port)
++
++	s := newSession(t, port)
++	answer, source := s.ask(first)
++	require.Equal(t, "first", answer)
++	require.Equal(t, first, source)
++	if connect {
++		// Every packet goes to the first destination.
++		answer, _ = s.ask(refused)
++		require.Equal(t, "first", answer)
++		return
++	}
++	for i := 0; i < 2; i++ { // the second time from what the session remembers
++		answer, source = s.ask(second)
++		require.Equal(t, "second", answer)
++		require.Equal(t, second, source)
++		for _, destination := range []M.Socksaddr{refused, at("private.test", refused.Port), at("::1", second.Port),
++			{Addr: netip.MustParseAddr("::ffff:127.0.0.9"), Port: refused.Port}, at("v6.test", second.Port), at("missing.test", second.Port), elsewhere} {
++			answer, _ = s.ask(destination)
++			require.Empty(t, answer, "packets to %s", destination)
++		}
++		answer, source = s.ask(first)
++		require.Equal(t, "first", answer, "the session goes on after refused packets")
++		require.Equal(t, first, source)
++	}
++	answer, source = s.ask(name)
++	require.Equal(t, "second", answer, "a name is resolved after the first packet too")
++	require.Equal(t, name, source, "the answer comes from the name")
++
++	s = newSession(t, port)
++	answer, source = s.ask(name)
++	require.Equal(t, "second", answer)
++	require.Equal(t, name, source)
++	answer, source = s.ask(first)
++	require.Equal(t, "first", answer)
++	require.Equal(t, first, source)
++	answer, _ = s.ask(refused)
++	require.Empty(t, answer)
++
++	s = newSession(t, port)
++	answer, _ = s.ask(refused)
++	require.Empty(t, answer)
++}
++
++// TestPacketDestinationLimit has a session reach more destinations than it
++// remembers.
++func TestPacketDestinationLimit(t *testing.T) {
++	listener, err := net.Listen("tcp4", "127.0.0.1:0")
++	require.NoError(t, err)
++	port := M.SocksaddrFromNet(listener.Addr()).Port
++	listener.Close()
++	ctx := include.Context(context.Background())
++	options, err := json.UnmarshalExtendedContext[option.Options](ctx, []byte(fmt.Sprintf(`{
++		"log": {"disabled": true},
++		"inbounds": [{"type": "socks", "tag": "in", "listen": "127.0.0.1", "listen_port": %d}],
++		"outbounds": [{"type": "direct", "tag": "direct"}],
++		"route": {"rules": [{"ip_cidr": "127.0.0.9/32", "action": "reject"}]}}`, port)))
++	require.NoError(t, err)
++	instance, err := box.New(box.Options{Context: ctx, Options: options})
++	require.NoError(t, err)
++	require.NoError(t, instance.Start())
++	t.Cleanup(func() { instance.Close() })
++	first := M.ParseSocksaddrHostPort("127.0.0.1", whoAmI(t, "127.0.0.1", "first"))
++	refused := M.ParseSocksaddrHostPort("127.0.0.9", whoAmI(t, "127.0.0.9", "refused"))
++	s := newSession(t, port)
++	answer, _ := s.ask(first)
++	require.Equal(t, "first", answer)
++	for i := 0; i < 3000; i++ { // nothing listens there
++		destination := netip.AddrFrom4([4]byte{127, 1, byte(i >> 8), byte(i)})
++		s.udp.Write(append(binary.BigEndian.AppendUint16(append([]byte{0, 0, 0, 1}, destination.AsSlice()...), 9), 'x'))
++	}
++	time.Sleep(200 * time.Millisecond)
++	answer, _ = s.ask(refused)
++	require.Empty(t, answer)
++	answer, _ = s.ask(first)
++	require.Equal(t, "first", answer)
++}
+diff --git a/route/route.go b/route/route.go
+index 7439d5dca..664d62e2d 100644
+--- a/route/route.go
++++ b/route/route.go
+@@ -258,6 +258,7 @@ func (r *Router) routePacketConnection(ctx context.Context, conn N.PacketConn, m
+ 	}
+ 	// TODO: move to UoT
+ 	metadata.Network = N.NetworkUDP
++	received := metadata
+ 
+ 	// Currently we don't have deadline usages for UDP connections
+ 	/*if deadline.NeedAdditionalReadDeadline(conn) {
+@@ -314,6 +315,9 @@ func (r *Router) routePacketConnection(ctx context.Context, conn N.PacketConn, m
+ 		conn = bufio.NewCachedPacketConn(conn, buffer.Buffer, buffer.Destination)
+ 		N.PutPacketBuffer(buffer)
+ 	}
++	if !metadata.FakeIP && !metadata.UDPConnect {
++		conn = newDestinationPacketConn(ctx, r, conn, received, metadata, selectedOutbound)
++	}
+ 	if selectedRule != nil {
+ 		metadata.RouteRule = selectedRule.String()
+ 	}
